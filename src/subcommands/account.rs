@@ -15,12 +15,13 @@ use faster_hex::hex_string;
 use super::{CliSubCommand, Output};
 use crate::plugin::PluginManager;
 use crate::utils::{
-    arg::lock_arg,
+    arg::{lock_arg, quantum_key},
     arg_parser::{
         ArgParser, ExtendedPrivkeyPathParser, FilePathParser, FixedHashParser, FromStrParser,
         HexParser, PrivkeyPathParser, PrivkeyWrapper,
     },
     other::{address_json, h160_from_slice, read_password},
+    quantum::QuantumKey,
 };
 
 pub struct AccountSubCommand<'a> {
@@ -80,6 +81,15 @@ impl<'a> AccountSubCommand<'a> {
 
 [1]: https://github.com/nervosnetwork/ckb-system-scripts/blob/master/c/secp256k1_blake160_sighash_all.c
 [2]: https://github.com/obsidiansystems/ckb-plugin-ledger"),
+                App::new("new-quantum")
+                    .about("Create an SLH-DSA key file and show its addresses")
+                    .arg(quantum_key().required(true))
+                    .arg(Arg::with_name("parameter-set").long("parameter-set").takes_value(true)
+                        .default_value("SLH-DSA-SHA2-128s")
+                        .about("FIPS 205 parameter set, e.g. SLH-DSA-SHAKE-256f")),
+                App::new("quantum-address")
+                    .about("Show addresses for an existing SLH-DSA key file")
+                    .arg(quantum_key().required(true)),
                 App::new("new").about("Create a new account and print related information."),
                 App::new("import")
                     .about("Import an unencrypted private key from <privkey-path> and create a new account.")
@@ -198,6 +208,19 @@ impl<'a> AccountSubCommand<'a> {
 impl CliSubCommand for AccountSubCommand<'_> {
     fn process(&mut self, matches: &ArgMatches, _debug: bool) -> Result<Output, String> {
         match matches.subcommand() {
+            (cmd @ ("new-quantum" | "quantum-address"), Some(m)) => {
+                let path = Path::new(m.value_of("quantum-key").unwrap());
+                let key = if cmd == "new-quantum" {
+                    QuantumKey::generate(path, m.value_of("parameter-set").unwrap())?
+                } else {
+                    QuantumKey::read(path)?
+                };
+                Ok(Output::new_output(serde_json::json!({
+                    "lock_arg": format!("0x{}", hex_string(&key.args())),
+                    "mainnet": key.address(NetworkType::Mainnet)?.to_string(),
+                    "testnet": key.address(NetworkType::Testnet)?.to_string(),
+                })))
+            }
             ("list", Some(m)) => {
                 let mut accounts = self.plugin_mgr.keystore_handler().list_account()?;
                 // Sort by file path name

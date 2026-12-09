@@ -201,7 +201,17 @@ pub fn get_live_cell(
                 .get(id)
                 .cloned()
                 .ok_or("Output not found")?;
-            Ok((output.into(), Bytes::new()))
+            let data = if with_data {
+                tx.inner
+                    .outputs_data
+                    .get(id)
+                    .ok_or("Output data not found")?
+                    .clone()
+                    .into_bytes()
+            } else {
+                Bytes::new()
+            };
+            Ok((output.into(), data))
         }
         Status::Committed => get_live_cell_internal(client, out_point, with_data),
         Status::Unknown | Status::Rejected => Err(format!(
@@ -223,22 +233,15 @@ pub fn get_live_cell_internal(
             cell.status, out_point
         ));
     }
-    let cell_status = cell.status.clone();
-    cell.cell
-        .map(|cell| {
-            (
-                cell.output.into(),
-                cell.data
-                    .map(|data| data.content.into_bytes())
-                    .unwrap_or_default(),
-            )
-        })
-        .ok_or_else(|| {
-            format!(
-                "Invalid input cell, status: {}, out_point: {}",
-                cell_status, out_point
-            )
-        })
+    let cell = cell
+        .cell
+        .ok_or_else(|| format!("Missing live cell: {out_point}"))?;
+    let data = match cell.data {
+        Some(data) => data.content.into_bytes(),
+        None if with_data => return Err(format!("Missing live cell data: {out_point}")),
+        None => Bytes::new(),
+    };
+    Ok((cell.output.into(), data))
 }
 
 pub fn get_network_type(rpc_client: &mut HttpRpcClient) -> Result<NetworkType, String> {
@@ -248,18 +251,21 @@ pub fn get_network_type(rpc_client: &mut HttpRpcClient) -> Result<NetworkType, S
         .ok_or_else(|| format!("Unexpected network type: {}", chain_info.chain))
 }
 
-pub fn check_capacity(capacity: u64, to_data_len: usize) -> Result<(), String> {
-    if capacity < MIN_SECP_CELL_CAPACITY {
-        return Err(format!(
-            "Capacity can not less than {} shannons",
-            MIN_SECP_CELL_CAPACITY
-        ));
+pub fn check_capacity(output: &CellOutput, data_len: usize) -> Result<(), String> {
+    let minimum = if super::quantum::is_quantum_script(&output.lock()) {
+        output
+            .occupied_capacity(Capacity::zero())
+            .map_err(|err| err.to_string())?
+            .as_u64()
+    } else {
+        MIN_SECP_CELL_CAPACITY
+    };
+    let capacity: u64 = output.capacity().unpack();
+    if capacity < minimum {
+        return Err(format!("Capacity can not less than {} shannons", minimum));
     }
-    if capacity < MIN_SECP_CELL_CAPACITY + (to_data_len as u64 * ONE_CKB) {
-        return Err(format!(
-            "Capacity can not hold {} bytes of data",
-            to_data_len
-        ));
+    if capacity < minimum + (data_len as u64 * ONE_CKB) {
+        return Err(format!("Capacity can not hold {} bytes of data", data_len));
     }
     Ok(())
 }

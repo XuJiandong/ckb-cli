@@ -48,6 +48,7 @@ use crate::utils::{
         check_capacity, get_address, get_arg_value, get_genesis_info, get_network_type,
         get_to_data, h160_from_slice, map_tx_builder_error_2_str, read_password, to_live_cell_info,
     },
+    quantum::{self, QuantumKey},
     rpc::HttpRpcClient,
     signer::KeyStoreHandlerSigner,
 };
@@ -85,12 +86,13 @@ impl<'a> WalletSubCommand<'a> {
             .subcommands(vec![
                 App::new("transfer")
                     .about("Transfer capacity to an address (can have data)")
-                    .arg(arg::privkey_path().required_unless(arg::from_account().get_name()))
+                    .arg(arg::privkey_path().required_unless_one(&["from-account", "quantum-key"]))
                     .arg(
                         arg::from_account()
-                            .required_unless(arg::privkey_path().get_name())
+                            .required_unless_one(&["privkey-path", "quantum-key"])
                             .conflicts_with(arg::privkey_path().get_name()),
                     )
+                    .arg(arg::quantum_key().conflicts_with_all(&["privkey-path", "from-account", "from-locked-address", "derive-change-address"]))
                     .arg(arg::from_locked_address())
                     .arg(arg::to_address().required(true))
                     .arg(arg::to_data())
@@ -105,7 +107,7 @@ impl<'a> WalletSubCommand<'a> {
                     .arg(
                         Arg::with_name("skip-check-to-address")
                             .long("skip-check-to-address")
-                            .about("Skip check <to-address> (default only allow sighash/multisig address), be cautious to use this flag"))
+                            .about("Skip check <to-address> (default allow sighash, multisig and quantum-resistant addresses), be cautious to use this flag"))
                     .arg(
                         Arg::with_name("type-id")
                             .long("type-id")
@@ -128,39 +130,26 @@ impl<'a> WalletSubCommand<'a> {
             ])
     }
 
-    pub fn transfer(
+    fn secp_funding(
         &mut self,
-        args: TransferArgs,
-        skip_check: bool,
-    ) -> Result<TransactionView, String> {
-        let TransferArgs {
-            privkey_path,
-            from_account,
-            from_locked_address,
-            password,
-            derive_receiving_address_length,
-            derive_change_address,
-            capacity,
-            fee_rate,
-            force_small_change_as_fee,
-            to_address,
-            to_data,
-            is_type_id,
-            skip_check_to_address,
-        } = args;
-
-        let network_type = get_network_type(self.rpc_client)?;
-        let from_privkey: Option<PrivkeyWrapper> = privkey_path
-            .map(|input| PrivkeyPathParser.parse(&input))
+        args: &TransferArgs,
+        network_type: ckb_sdk::NetworkType,
+    ) -> Result<TransferFunding, String> {
+        let from_privkey: Option<PrivkeyWrapper> = args
+            .privkey_path
+            .as_deref()
+            .map(|input| PrivkeyPathParser.parse(input))
             .transpose()?;
-        let from_account: Option<H160> = from_account
+        let from_account: Option<H160> = args
+            .from_account
+            .as_deref()
             .map(|input| {
                 FixedHashParser::<H160>::default()
-                    .parse(&input)
+                    .parse(input)
                     .or_else(|err| {
                         let result: Result<Address, String> = AddressParser::new_sighash()
                             .set_network(network_type)
-                            .parse(&input);
+                            .parse(input);
                         result
                             .and_then(|address| {
                                 h160_from_slice(address.payload().args().as_ref(), "address")
@@ -169,42 +158,38 @@ impl<'a> WalletSubCommand<'a> {
                     })
             })
             .transpose()?;
-        let from_locked_address: Option<Address> = from_locked_address
+        let from_locked_address: Option<Address> = args
+            .from_locked_address
+            .as_deref()
             .map(|input| {
                 AddressParser::new_multisig(MultisigScript::Legacy)
                     .set_network(network_type)
-                    .parse(&input)
+                    .parse(input)
                     .or(AddressParser::new_multisig(MultisigScript::V2)
                         .set_network(network_type)
-                        .parse(&input))
+                        .parse(input))
             })
             .transpose()?;
-        let to_capacity: u64 = CapacityParser.parse(&capacity)?.into();
-        let fee_rate: u64 = FromStrParser::<u64>::default().parse(&fee_rate)?;
-        let force_small_change_as_fee: Option<u64> = force_small_change_as_fee
-            .map(|s| CapacityParser.parse(&s).map(Into::into))
-            .transpose()?;
-        let receiving_address_length: u32 = derive_receiving_address_length
-            .map(|input| FromStrParser::<u32>::default().parse(&input))
+        let receiving_address_length: u32 = args
+            .derive_receiving_address_length
+            .as_deref()
+            .map(|input| FromStrParser::<u32>::default().parse(input))
             .transpose()?
             .unwrap_or(1000);
-        let last_change_address_opt: Option<Address> = derive_change_address
+        let last_change_address_opt: Option<Address> = args
+            .derive_change_address
+            .as_deref()
             .map(|input| {
                 AddressParser::default()
                     .set_network(network_type)
-                    .parse(&input)
+                    .parse(input)
             })
             .transpose()?;
-        let to_address: Address = AddressParser::default()
-            .set_network(network_type)
-            .parse(&to_address)?;
-        let to_data = to_data.unwrap_or_default();
-
         let (from_address_payload, password) = if let Some(from_privkey) = from_privkey.as_ref() {
             let from_pubkey = secp256k1::PublicKey::from_secret_key(&SECP256K1, from_privkey);
             (AddressPayload::from_pubkey(&from_pubkey), None)
         } else {
-            let password = if let Some(password) = password {
+            let password = if let Some(password) = args.password.clone() {
                 Some(password)
             } else if self.plugin_mgr.keystore_require_password() {
                 Some(read_password(false, None)?)
@@ -238,32 +223,6 @@ impl<'a> WalletSubCommand<'a> {
                 return Err(format!("{}: only support epoch since value", err_prefix));
             }
         }
-
-        let to_address_hash_type = to_address.payload().hash_type();
-        let to_address_code_hash: H256 = to_address
-            .payload()
-            .code_hash(Some(to_address.network()))
-            .unpack();
-        let to_address_args_len = to_address.payload().args().len();
-        if !(skip_check_to_address
-            || (to_address_hash_type == ScriptHashType::Type
-                && to_address_code_hash == SIGHASH_TYPE_HASH
-                && to_address_args_len == 20)
-            || (to_address_hash_type == MultisigScript::V2.script_id().hash_type
-                && to_address_code_hash == MultisigScript::V2.script_id().code_hash
-                && (to_address_args_len == 20 || to_address_args_len == 28))
-            || (to_address_hash_type == MultisigScript::Legacy.script_id().hash_type
-                && to_address_code_hash == MultisigScript::Legacy.script_id().code_hash
-                && (to_address_args_len == 20 || to_address_args_len == 28)))
-        {
-            return Err(format!(
-                "Invalid to-address: {}\n[Hint]: Add `--skip-check-to-address` flag to transfer to any address",
-                to_address
-            ));
-        }
-        check_capacity(to_capacity, to_data.len())?;
-
-        let genesis_info = self.genesis_info()?;
 
         // The lock scripts for search live cells
         let sighash_placeholder_witness = WitnessArgs::new_builder()
@@ -418,10 +377,85 @@ impl<'a> WalletSubCommand<'a> {
             }
         }
 
+        Ok(TransferFunding {
+            change: Script::from(&change_address_payload),
+            provider: CapacityProvider::new(lock_scripts),
+            unlockers,
+        })
+    }
+
+    pub fn transfer(
+        &mut self,
+        args: TransferArgs,
+        skip_check: bool,
+    ) -> Result<TransactionView, String> {
+        let network_type = get_network_type(self.rpc_client)?;
+        let funding = if let Some(path) = args.quantum_key.as_ref() {
+            let key = QuantumKey::read(path.as_ref())?;
+            let script = Script::from(key.address(network_type)?.payload());
+            let provider =
+                CapacityProvider::new_simple(vec![(script.clone(), key.placeholder_witness())]);
+            let mut unlockers: HashMap<_, Box<dyn ScriptUnlocker>> = HashMap::new();
+            unlockers.insert(ScriptId::from(&script), Box::new(key));
+            TransferFunding {
+                change: script,
+                provider,
+                unlockers,
+            }
+        } else {
+            self.secp_funding(&args, network_type)?
+        };
+        let TransferArgs {
+            capacity,
+            fee_rate,
+            force_small_change_as_fee,
+            to_address,
+            to_data,
+            is_type_id,
+            skip_check_to_address,
+            ..
+        } = args;
+        let to_capacity: u64 = CapacityParser.parse(&capacity)?.into();
+        let fee_rate: u64 = FromStrParser::<u64>::default().parse(&fee_rate)?;
+        let force_small_change_as_fee: Option<u64> = force_small_change_as_fee
+            .map(|s| CapacityParser.parse(&s).map(Into::into))
+            .transpose()?;
+        let to_address: Address = AddressParser::default()
+            .set_network(network_type)
+            .parse(&to_address)?;
+        let to_data = to_data.unwrap_or_default();
+
+        let to_address_hash_type = to_address.payload().hash_type();
+        let to_address_code_hash: H256 = to_address
+            .payload()
+            .code_hash(Some(to_address.network()))
+            .unpack();
+        let to_address_args_len = to_address.payload().args().len();
+        let to_quantum = quantum::is_quantum_address(&to_address, network_type);
+        if !(skip_check_to_address
+            || to_quantum
+            || (to_address_hash_type == ScriptHashType::Type
+                && to_address_code_hash == SIGHASH_TYPE_HASH
+                && to_address_args_len == 20)
+            || (to_address_hash_type == MultisigScript::V2.script_id().hash_type
+                && to_address_code_hash == MultisigScript::V2.script_id().code_hash
+                && (to_address_args_len == 20 || to_address_args_len == 28))
+            || (to_address_hash_type == MultisigScript::Legacy.script_id().hash_type
+                && to_address_code_hash == MultisigScript::Legacy.script_id().code_hash
+                && (to_address_args_len == 20 || to_address_args_len == 28)))
+        {
+            return Err(format!(
+                "Invalid to-address: {}\n[Hint]: Add `--skip-check-to-address` flag to transfer to any address",
+                to_address
+            ));
+        }
+
+        let genesis_info = self.genesis_info()?;
+
         let balancer = CapacityBalancer {
             fee_rate: FeeRate::from_u64(fee_rate),
-            change_lock_script: Some(Script::from(&change_address_payload)),
-            capacity_provider: CapacityProvider::new(lock_scripts),
+            change_lock_script: Some(funding.change),
+            capacity_provider: funding.provider,
             force_small_change_as_fee,
         };
         let tx_dep_provider = DefaultTransactionDependencyProvider::new(self.rpc_client.url(), 10);
@@ -445,6 +479,7 @@ impl<'a> WalletSubCommand<'a> {
             .lock(to_address.payload())
             .type_(placeholder_type_script.pack())
             .build();
+        check_capacity(&to_output, to_data.len())?;
         let builder = CapacityTransferBuilder::new(vec![(to_output, to_data)]);
         let mut tx = builder
             .build_balanced(
@@ -453,7 +488,7 @@ impl<'a> WalletSubCommand<'a> {
                 &header_dep_resolver,
                 &tx_dep_provider,
                 &balancer,
-                &unlockers,
+                &funding.unlockers,
             )
             .map_err(|err| {
                 if balancer.force_small_change_as_fee.is_none() {
@@ -496,10 +531,15 @@ impl<'a> WalletSubCommand<'a> {
             tx = tx.as_advanced_builder().set_outputs(outputs).build();
         }
         let (tx, still_locked_groups) =
-            unlock_tx(tx, &tx_dep_provider, &unlockers).map_err(|err| err.to_string())?;
+            unlock_tx(tx, &tx_dep_provider, &funding.unlockers).map_err(|err| err.to_string())?;
         assert!(still_locked_groups.is_empty());
 
-        let outputs_validator = if is_type_id || skip_check || skip_check_to_address {
+        let outputs_validator = if is_type_id
+            || skip_check
+            || skip_check_to_address
+            || to_quantum
+            || args.quantum_key.is_some()
+        {
             Some(json_types::OutputsValidator::Passthrough)
         } else {
             None
@@ -586,6 +626,7 @@ impl CliSubCommand for WalletSubCommand<'_> {
             ("transfer", Some(m)) => {
                 let to_data = get_to_data(m)?;
                 let args = TransferArgs {
+                    quantum_key: m.value_of("quantum-key").map(str::to_owned),
                     privkey_path: m.value_of("privkey-path").map(|s| s.to_string()),
                     from_account: m.value_of("from-account").map(|s| s.to_string()),
                     from_locked_address: m.value_of("from-locked-address").map(|s| s.to_string()),
@@ -707,8 +748,15 @@ impl CliSubCommand for WalletSubCommand<'_> {
     }
 }
 
+struct TransferFunding {
+    change: Script,
+    provider: CapacityProvider,
+    unlockers: HashMap<ScriptId, Box<dyn ScriptUnlocker>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct TransferArgs {
+    pub quantum_key: Option<String>,
     pub privkey_path: Option<String>,
     pub from_account: Option<String>,
     pub from_locked_address: Option<String>,

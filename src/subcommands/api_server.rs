@@ -404,6 +404,7 @@ impl HttpTransferArgs {
         let capacity = HumanCapacity::from(self.capacity).to_string();
         let fee_rate = self.fee_rate.to_string();
         TransferArgs {
+            quantum_key: None,
             privkey_path: Some(privkey_path),
             from_account: None,
             from_locked_address: self.from_locked_address,

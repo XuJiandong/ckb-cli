@@ -6,7 +6,7 @@ CKB command line tool
     rpc         Invoke RPC call to node
     account     Manage accounts
     mock-tx     Handle mock transactions (verify/send)
-    tx          Handle common sighash/multisig transaction
+    tx          Build and sign sighash, multisig and quantum-resistant transactions
     util        Utilities
     molecule    Molecule encode/decode utilities
     wallet      Transfer / query balance (with local index) / key utils
@@ -43,6 +43,30 @@ ckb-cli --help
 # RPC help doc
 ckb-cli rpc --help
 ```
+
+### Quantum-resistant accounts
+
+On mainnet and testnet, the wallet supports single-signature addresses for the
+deployed `c-sphincs-all-in-one-lock`. Create an SLH-DSA key and display its
+addresses with the following command. The key file contains an unencrypted
+private key. Store it privately and keep a backup.
+
+```sh
+ckb-cli account new-quantum --quantum-key owner.der --parameter-set SLH-DSA-SHA2-128s
+ckb-cli account quantum-address --quantum-key owner.der
+```
+
+Use the address for your network as the recipient of `wallet transfer`.
+A quantum-resistant output with empty data and no type script occupies 73 CKB.
+To spend it, supply the key file as the funding source.
+
+```sh
+ckb-cli wallet transfer --quantum-key owner.der --to-address "$RECIPIENT" --capacity 100
+```
+
+For transactions built with `ckb-cli tx`, use `add-output --to-quantum-address`
+for a quantum-resistant recipient. Use `sign-inputs --quantum-key owner.der --add-signatures`
+to sign matching inputs.
 
 ### Example: Get tip header (yaml output format)
 

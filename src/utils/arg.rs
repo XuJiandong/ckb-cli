@@ -13,6 +13,13 @@ pub fn privkey_path<'a>() -> Arg<'a> {
         .about("Private key file path (only read first line)")
 }
 
+pub fn quantum_key<'a>() -> Arg<'a> {
+    Arg::with_name("quantum-key")
+        .long("quantum-key")
+        .takes_value(true)
+        .about("SLH-DSA private key file (unencrypted PKCS#8 DER)")
+}
+
 pub fn pubkey<'a>() -> Arg<'a> {
     Arg::with_name("pubkey")
         .long("pubkey")

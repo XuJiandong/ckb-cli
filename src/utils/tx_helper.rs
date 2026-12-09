@@ -4,9 +4,7 @@ use ckb_types::{
     bytes::{Bytes, BytesMut},
     core::{ScriptHashType, TransactionBuilder, TransactionView},
     h256,
-    packed::{
-        self, Byte32, CellDep, CellInput, CellOutput, OutPoint, Script, Transaction, WitnessArgs,
-    },
+    packed::{self, CellDep, CellInput, CellOutput, OutPoint, Script, Transaction, WitnessArgs},
     prelude::*,
     H160, H256,
 };
@@ -14,24 +12,25 @@ use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
 
 use ckb_sdk::constants::{MultisigScript, SECP_SIGNATURE_SIZE, SIGHASH_TYPE_HASH};
-use ckb_sdk::{unlock::MultisigConfig, Since};
+use ckb_sdk::{traits::CellDepResolver, unlock::MultisigConfig, NetworkType, Since};
 
 use crate::utils::genesis_info::GenesisInfo;
 use crate::utils::other::{h160_from_slice, h160_from_slice_prefix};
+use crate::utils::quantum::{self, QuantumKey};
 
 // TODO: Add dao support
 
 pub const ZERO_HASH: H256 =
     h256!("0x0000000000000000000000000000000000000000000000000000000000000000");
 
-/// A transaction helper handle input/output with secp256k1(sighash/multisg) lock
+/// Build and sign transactions with supported lock scripts.
 ///  1. Sign transaction
 ///  2. Inspect transaction information
 #[derive(Clone)]
 pub struct TxHelper {
     transaction: TransactionView,
     multisig_configs: HashMap<H160, MultisigConfig>,
-    // Only support sighash/multisig signatures
+    // Detached signatures are indexed by the lock args in the tx file.
     signatures: HashMap<Bytes, HashSet<Bytes>>,
 }
 
@@ -121,22 +120,19 @@ impl TxHelper {
             .since(since)
             .build();
 
-        self.transaction = self.transaction.as_advanced_builder().input(input).build();
+        let transaction = self.transaction.as_advanced_builder().input(input).build();
         let mut cell_deps: HashSet<CellDep> = self.transaction.cell_deps().into_iter().collect();
-        for ((code_hash, _), _) in self.input_group(get_live_cell, skip_check)?.into_iter() {
-            let code_hash: H256 = code_hash.unpack();
-            if code_hash == SIGHASH_TYPE_HASH {
-                cell_deps.insert(genesis_info.sighash_dep());
-            } else if code_hash == MultisigScript::Legacy.script_id().code_hash {
-                cell_deps.insert(genesis_info.multisig_dep(MultisigScript::Legacy));
-            } else if code_hash == MultisigScript::V2.script_id().code_hash {
-                cell_deps.insert(genesis_info.multisig_dep(MultisigScript::V2));
+        for lock in self
+            .input_group(&transaction, get_live_cell, skip_check)?
+            .keys()
+        {
+            if let Some(dep) = genesis_info.cell_dep_resolver.resolve(lock) {
+                cell_deps.insert(dep);
             } else if !skip_check {
-                panic!("Unexpected input code_hash: {:#x}", code_hash);
+                return Err(format!("No cell dependency for lock {}", lock));
             }
         }
-        self.transaction = self
-            .transaction
+        self.transaction = transaction
             .as_advanced_builder()
             .set_cell_deps(cell_deps.into_iter().collect())
             .build();
@@ -154,15 +150,18 @@ impl TxHelper {
     }
 
     pub fn add_signature(&mut self, lock_arg: Bytes, signature: Bytes) -> Result<bool, String> {
-        if lock_arg.len() != 20 && lock_arg.len() != 28 {
+        if lock_arg.len() == 32 {
+            if !quantum::validate_lock_field(&lock_arg, &signature) {
+                return Err("Invalid quantum-resistant witness lock for lock args".into());
+            }
+        } else if lock_arg.len() != 20 && lock_arg.len() != 28 {
             return Err(format!(
                 "Invalid lock_arg(0x{}) length({}) with signature(0x{})",
                 hex_string(lock_arg.as_ref()),
                 lock_arg.len(),
                 hex_string(signature.as_ref()),
             ));
-        }
-        if signature.len() != SECP_SIGNATURE_SIZE {
+        } else if signature.len() != SECP_SIGNATURE_SIZE {
             return Err(format!(
                 "Invalid signature length({}) for lock_arg(0x{})",
                 signature.len(),
@@ -180,13 +179,14 @@ impl TxHelper {
         self.multisig_configs.insert(config.hash160(), config);
     }
 
-    pub fn input_group<F: FnMut(OutPoint, bool) -> Result<CellOutput, String>>(
+    fn input_group<F: FnMut(OutPoint, bool) -> Result<CellOutput, String>>(
         &self,
+        transaction: &TransactionView,
         mut get_live_cell: F,
         skip_check: bool,
-    ) -> Result<HashMap<(Byte32, Bytes), Vec<usize>>, String> {
-        let mut input_group: HashMap<(Byte32, Bytes), Vec<usize>> = HashMap::default();
-        for (idx, input) in self.transaction.inputs().into_iter().enumerate() {
+    ) -> Result<HashMap<Script, Vec<usize>>, String> {
+        let mut input_group: HashMap<Script, Vec<usize>> = HashMap::default();
+        for (idx, input) in transaction.inputs().into_iter().enumerate() {
             let lock = get_live_cell(input.previous_output(), false)?.lock();
             check_lock_script(&lock, skip_check, /*allow_zero_lock*/ false)
                 .map_err(|err| format!("Input(no.{}) {}", idx + 1, err))?;
@@ -208,10 +208,7 @@ impl TxHelper {
                     ));
                 }
             }
-            input_group
-                .entry((code_hash, lock_arg))
-                .or_default()
-                .push(idx);
+            input_group.entry(lock).or_default().push(idx);
         }
         Ok(input_group)
     }
@@ -251,9 +248,12 @@ impl TxHelper {
         let witnesses = self.init_witnesses();
         let input_size = self.transaction.inputs().len();
         let mut signatures: HashMap<Bytes, Bytes> = Default::default();
-        for ((code_hash, lock_arg), idxs) in
-            self.input_group(get_live_cell, skip_check)?.into_iter()
+        for (lock, idxs) in self
+            .input_group(&self.transaction, get_live_cell, skip_check)?
+            .into_iter()
         {
+            let code_hash = lock.code_hash();
+            let lock_arg = lock.args().raw_data();
             if code_hash != SIGHASH_TYPE_HASH.pack()
                 && code_hash != MultisigScript::Legacy.script_id().code_hash.pack()
                 && code_hash != MultisigScript::V2.script_id().code_hash.pack()
@@ -294,26 +294,60 @@ impl TxHelper {
         Ok(signatures)
     }
 
+    pub fn sign_quantum_inputs(
+        &self,
+        key: &QuantumKey,
+        network: NetworkType,
+        mut get_cell: impl FnMut(OutPoint) -> Result<(CellOutput, Bytes), String>,
+        skip_check: bool,
+    ) -> Result<HashMap<Bytes, Bytes>, String> {
+        let script = Script::from(key.address(network)?.payload());
+        let mut inputs = Vec::new();
+        let mut indices = Vec::new();
+        for (i, input) in self.transaction.inputs().into_iter().enumerate() {
+            let (output, data) = get_cell(input.previous_output())?;
+            check_lock_script(&output.lock(), skip_check, false)?;
+            if output.lock() == script {
+                indices.push(i);
+            }
+            inputs.push((output, data));
+        }
+        if indices.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // build_tx pads missing input witnesses. Sign that same representation.
+        let tx = self
+            .transaction
+            .as_advanced_builder()
+            .set_witnesses(self.init_witnesses())
+            .build();
+        let lock = key
+            .sign_group(&tx, &inputs, &indices)
+            .map_err(|e| e.to_string())?;
+        Ok(HashMap::from([(script.args().raw_data(), lock)]))
+    }
+
     pub fn build_tx<F: FnMut(OutPoint, bool) -> Result<CellOutput, String>>(
         &self,
         get_live_cell: F,
         skip_check: bool,
     ) -> Result<TransactionView, String> {
         let mut witnesses = self.init_witnesses();
-        for ((code_hash, lock_arg), idxs) in
-            self.input_group(get_live_cell, skip_check)?.into_iter()
+        for (lock, idxs) in self
+            .input_group(&self.transaction, get_live_cell, skip_check)?
+            .into_iter()
         {
-            if skip_check && !self.signatures.contains_key(&lock_arg) {
+            let code_hash = lock.code_hash();
+            let lock_arg = lock.args().raw_data();
+            // A custom lock can share the same 32-byte args as a quantum lock.
+            if skip_check
+                && (!self.signatures.contains_key(&lock_arg)
+                    || (lock_arg.len() == 32 && !quantum::is_quantum_script(&lock)))
+            {
                 continue;
             }
             let signatures = self.signatures.get(&lock_arg).ok_or_else(|| {
-                let lock_script = rpc_types::Script::from(
-                    Script::new_builder()
-                        .hash_type(ScriptHashType::Type)
-                        .code_hash(code_hash.clone())
-                        .args(lock_arg.pack())
-                        .build(),
-                );
+                let lock_script = rpc_types::Script::from(lock.clone());
                 format!(
                     "Missing signatures for lock_script: {}",
                     serde_json::to_string_pretty(&lock_script).unwrap()
@@ -344,7 +378,7 @@ impl TxHelper {
             } else {
                 if signatures.len() != 1 {
                     return Err(format!(
-                        "Invalid secp signature length for lock_arg: 0x{}, got: {}, expected: 1",
+                        "Invalid signature count for lock_arg: 0x{}, got: {}, expected: 1",
                         hex_string(&lock_arg),
                         signatures.len(),
                     ));
@@ -430,6 +464,16 @@ pub fn check_lock_script(
     let code_hash: H256 = lock.code_hash().unpack();
     let hash_type: ScriptHashType = lock.hash_type().try_into().expect("hash_type");
     let lock_args = lock.args().raw_data();
+
+    if code_hash == quantum::MAINNET.code_hash || code_hash == quantum::TESTNET.code_hash {
+        return if quantum::is_quantum_script(lock) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Invalid quantum-resistant lock hash type or args: {lock}"
+            ))
+        };
+    }
 
     let code_hash_category = if code_hash == SIGHASH_TYPE_HASH {
         CodeHashCategory::Sighash
