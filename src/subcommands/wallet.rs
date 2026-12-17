@@ -9,10 +9,11 @@ use ckb_hash::new_blake2b;
 use ckb_jsonrpc_types as json_types;
 use ckb_sdk::{
     constants::{MultisigScript, DAO_TYPE_HASH, SIGHASH_TYPE_HASH},
+    rpc::ckb_indexer::{IndexerRpcClient, Order, SearchKey},
     traits::{
         CellCollector, CellQueryOptions, DefaultCellCollector, DefaultHeaderDepResolver,
-        DefaultTransactionDependencyProvider, MaturityOption, PrimaryScriptType, Signer,
-        ValueRangeOption,
+        DefaultTransactionDependencyProvider, LiveCell as SdkLiveCell, MaturityOption,
+        PrimaryScriptType, QueryOrder, Signer, ValueRangeOption,
     },
     tx_builder::{
         transfer::CapacityTransferBuilder, unlock_tx, BalanceTxCapacityError, CapacityBalancer,
@@ -579,18 +580,52 @@ impl<'a> WalletSubCommand<'a> {
         to_number: u64,
         limit: u32,
     ) -> Result<Vec<LiveCell>, String> {
-        let mut cell_collector = DefaultCellCollector::new(self.rpc_client.url());
-
+        let mut cells = Vec::new();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut query = CellQueryOptions::new(script, script_type);
         query.maturity = MaturityOption::Both;
         query.min_total_capacity = u64::MAX;
         query.limit = Some(limit);
         query.block_range = Some(ValueRangeOption::new(from_number, to_number));
-        let (cells, _total_capacity) = cell_collector
-            .collect_live_cells(&query, false)
-            .map_err(|err| err.to_string())?;
 
+        // The SDK's `CellQueryOptions::limit` is the page size, not the number of
+        // results: with `min_total_capacity = u64::MAX` it keeps paging until the
+        // indexer is exhausted and returns every matched cell. Query the indexer
+        // directly, filtering with the same rules the SDK uses, and stop as soon
+        // as `limit` matched cells have been collected.
+        let mut cell_collector = DefaultCellCollector::new(self.rpc_client.url());
+        cell_collector
+            .check_ckb_chain()
+            .map_err(|err| err.to_string())?;
+        let indexer_client = IndexerRpcClient::new(self.rpc_client.url());
+        let search_key = SearchKey::from(query.clone());
+        let order = match query.order {
+            QueryOrder::Asc => Order::Asc,
+            QueryOrder::Desc => Order::Desc,
+        };
         let max_mature_number = get_max_mature_number(self.rpc_client.client())?;
+        let mut last_cursor: Option<json_types::JsonBytes> = None;
+        'outer: loop {
+            let page = indexer_client
+                .get_cells(search_key.clone(), order.clone(), limit.into(), last_cursor)
+                .map_err(|err| err.to_string())?;
+            if page.objects.is_empty() {
+                break;
+            }
+            for cell in page.objects {
+                let live_cell = SdkLiveCell::from(cell);
+                if !query.match_cell(&live_cell, max_mature_number) {
+                    continue;
+                }
+                cells.push(live_cell);
+                if cells.len() >= limit as usize {
+                    break 'outer;
+                }
+            }
+            last_cursor = Some(page.last_cursor);
+        }
         let live_cells = cells
             .into_iter()
             .map(|cell| {

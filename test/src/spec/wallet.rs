@@ -90,6 +90,16 @@ impl Spec for WalletTransfer {
         ));
         assert!(output.contains(&tx_hash));
 
+        // Account 2 now has two cells: `--limit 1` must return exactly one.
+        let value: serde_yaml::Value = serde_yaml::from_str(&output).unwrap();
+        assert_eq!(value["live_cells"].as_sequence().unwrap().len(), 2);
+        let output = setup.cli(&format!(
+            "wallet get-live-cells --address {} --limit 1",
+            ACCOUNT2_ADDRESS
+        ));
+        let value: serde_yaml::Value = serde_yaml::from_str(&output).unwrap();
+        assert_eq!(value["live_cells"].as_sequence().unwrap().len(), 1);
+
         // Transaction fee more than 1.0 CKB because change cell not reach 61.0 CKB
         let output = setup.cli(&format!(
             "wallet transfer --privkey-path {} --to-address {} --capacity 17997.99998",
@@ -148,6 +158,7 @@ impl Spec for WalletTransfer {
             ACCOUNT2_ADDRESS
         ));
         let value: serde_yaml::Value = serde_yaml::from_str(&output).unwrap();
+        assert_eq!(value["live_cells"].as_sequence().unwrap().len(), 1);
         let capacity_str = value["live_cells"][0]["capacity"]
             .as_str()
             .unwrap()
