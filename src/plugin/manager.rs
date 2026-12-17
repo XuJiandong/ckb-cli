@@ -915,7 +915,15 @@ impl PluginProcess {
                     let jsonrpc_response = JsonrpcResponse::from((id, response));
                     let response_string =
                         serde_json::to_string(&jsonrpc_response).expect("Serialize response error");
-                    log::debug!("Send response to plugin: {}", response_string);
+                    log::debug!(
+                        "Send response to plugin: id={}, status={}",
+                        jsonrpc_response.id,
+                        if jsonrpc_response.error.is_some() {
+                            "error"
+                        } else {
+                            "ok"
+                        }
+                    );
                     stdin
                         .write_all(format!("{}\n", response_string).as_bytes())
                         .map_err(|err| err.to_string())?;
@@ -931,7 +939,11 @@ impl PluginProcess {
                                 // TODO: use auto increment request id
                                 let jsonrpc_request = JsonrpcRequest::from(arguments);
                                 let request_string = serde_json::to_string(&jsonrpc_request).expect("Serialize request error");
-                                log::debug!("Send request to plugin: {}", request_string);
+                                log::debug!(
+                                    "Send request to plugin: method={}, id={}",
+                                    jsonrpc_request.method,
+                                    jsonrpc_request.id
+                                );
                                 stdin.write_all(format!("{}\n", request_string).as_bytes()).map_err(|err| err.to_string())?;
                                 stdin.flush().map_err(|err| err.to_string())?;
                                 loop {
@@ -1009,16 +1021,20 @@ impl PluginProcess {
                 let result: Result<JsonrpcResponse, _> = serde_json::from_str(&content);
                 if let Ok(jsonrpc_response) = result {
                     // Receive response from plugin
-                    log::debug!("Receive response from plugin: {}", content.trim());
                     let (id, response) = jsonrpc_response.try_into()?;
+                    log::debug!("Receive response from plugin: id={}, status=ok", id);
                     stdout_sender
                         .send((id, response))
                         .map_err(|err| err.to_string())?;
                 } else {
                     // Handle request from plugin
-                    log::debug!("Receive request from plugin: {}", content.trim());
                     let jsonrpc_request: JsonrpcRequest =
                         serde_json::from_str(&content).map_err(|err| err.to_string())?;
+                    log::debug!(
+                        "Receive request from plugin: method={}, id={}",
+                        jsonrpc_request.method,
+                        jsonrpc_request.id
+                    );
                     let (id, request) = jsonrpc_request.try_into()?;
                     let service_request = ServiceRequest::Request {
                         is_from_plugin: true,
@@ -1101,7 +1117,11 @@ impl Plugin {
         let jsonrpc_request = JsonrpcRequest::from((0, PluginRequest::GetConfig));
         let request_string =
             serde_json::to_string(&jsonrpc_request).expect("Serialize request error");
-        log::debug!("Send request to plugin: {}", request_string);
+        log::debug!(
+            "Send request to plugin: method={}, id={}",
+            jsonrpc_request.method,
+            jsonrpc_request.id
+        );
         stdin
             .write_all(format!("{}\n", request_string).as_bytes())
             .map_err(|err| err.to_string())?;
@@ -1111,11 +1131,18 @@ impl Plugin {
         buf_reader
             .read_line(&mut response_string)
             .map_err(|err| err.to_string())?;
-        log::debug!("Receive response from plugin: {}", response_string.trim());
         // TODO: make sure process exit
         let jsonrpc_response: JsonrpcResponse =
             serde_json::from_str(&response_string).map_err(|err| err.to_string())?;
         let (_id, response) = jsonrpc_response.try_into()?;
+        log::debug!(
+            "Receive response from plugin: id={}, status={}",
+            _id,
+            match response {
+                PluginResponse::Error(_) => "error",
+                _ => "ok",
+            }
+        );
         if let PluginResponse::PluginConfig(config) = response {
             Ok(config)
         } else {
