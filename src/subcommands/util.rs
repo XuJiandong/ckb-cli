@@ -552,22 +552,33 @@ message = "0x"
                 };
 
                 let recoverable = signature.len() == 65;
-                let signature = if signature.len() == 65 {
+                let message = secp256k1::Message::from_digest_slice(message.as_bytes())
+                    .expect("Convert to message failed");
+                let verify_ok = if signature.len() == 65 {
                     let recov_id = RecoveryId::try_from(i32::from(signature[64]))
                         .map_err(|err| err.to_string())?;
-                    RecoverableSignature::from_compact(&signature[0..64], recov_id)
-                        .map_err(|err| err.to_string())?
-                        .to_standard()
+                    let recoverable_signature =
+                        RecoverableSignature::from_compact(&signature[0..64], recov_id)
+                            .map_err(|err| err.to_string())?;
+                    // Both the (r, s) pair and the recovery id must match, otherwise a
+                    // signature with a wrong recovery id would still verify but recover
+                    // to a different public key.
+                    SECP256K1
+                        .verify_ecdsa(&message, &recoverable_signature.to_standard(), &pubkey)
+                        .is_ok()
+                        && SECP256K1
+                            .recover_ecdsa(&message, &recoverable_signature)
+                            .map(|recovered| recovered == pubkey)
+                            .unwrap_or(false)
                 } else if signature.len() == 64 {
-                    Signature::from_compact(&signature).map_err(|err| err.to_string())?
+                    let signature =
+                        Signature::from_compact(&signature).map_err(|err| err.to_string())?;
+                    SECP256K1
+                        .verify_ecdsa(&message, &signature, &pubkey)
+                        .is_ok()
                 } else {
                     return Err(format!("Invalid signature length: {}", signature.len()));
                 };
-                let message = secp256k1::Message::from_digest_slice(message.as_bytes())
-                    .expect("Convert to message failed");
-                let verify_ok = SECP256K1
-                    .verify_ecdsa(&message, &signature, &pubkey)
-                    .is_ok();
                 let result = serde_json::json!({
                     "pubkey": format!("0x{}", hex_string(&pubkey.serialize()[..])),
                     "recoverable": recoverable,

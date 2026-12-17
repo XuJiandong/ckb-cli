@@ -104,6 +104,18 @@ impl Spec for Util {
         assert!(recoverable);
         assert!(verify_ok);
 
+        // Same (r, s) but with a different recovery id: the recovery id must be checked too
+        let wrong_recid_signature = format!("{}01", &signature[..signature.len() - 2]);
+        let output = setup.cli(&format!(
+            "util verify-signature --message {} --signature {} --privkey-path {}",
+            message, wrong_recid_signature, account_privkey,
+        ));
+        let value: serde_yaml::Value = serde_yaml::from_str(&output).unwrap();
+        let recoverable = value["recoverable"].as_bool().unwrap();
+        let verify_ok = value["verify-ok"].as_bool().unwrap();
+        assert!(recoverable);
+        assert!(!verify_ok);
+
         let output = setup.cli(&format!(
             "util verify-signature --message {} --signature {} --privkey-path {}",
             message,
