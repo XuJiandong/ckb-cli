@@ -253,7 +253,9 @@ impl InteractiveEnv {
             Ok(matches) => match matches.subcommand() {
                 ("config", Some(m)) => {
                     if let Some(url) = m.value_of("url") {
-                        self.config.set_url(url.to_string());
+                        let url = url.to_string();
+                        self.plugin_mgr.rpc_url_changed(url.clone())?;
+                        self.config.set_url(url);
                         self.rpc_client = HttpRpcClient::new(self.config.get_url().to_string());
                         self.raw_rpc_client = RawHttpRpcClient::new(self.config.get_url());
                         self.config
