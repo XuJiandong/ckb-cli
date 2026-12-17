@@ -16,7 +16,8 @@ macro_rules! block_on {
         let ret: io::Result<Output> = rt.block_on(async {
             let c = new_tcp_client($addr).await?;
             let mut h = c.subscribe_list::<$output, _, _>($topic).await.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not a subcribe port, please set ckb `tcp_listen_address` to use subcribe rpc feature"))?;
-            while let Some(Ok((topic, r))) = h.next().await {
+            while let Some(item) = h.next().await {
+                let (topic, r) = item?;
                 Output::new_output(SubOutputFormat::new(topic, r)).print($format, $color);
                 println!("");
             }
