@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -310,6 +311,9 @@ impl KeyStore {
             let path = entry.path();
             if path.is_file() {
                 let filename = path.file_name().and_then(OsStr::to_str).expect("file_name");
+                if filename.starts_with('.') {
+                    continue;
+                }
                 if let Some((hash160, ckb_root_opt)) = filename
                     .rsplit_once("--")
                     .map(|x| x.1)
@@ -427,24 +431,30 @@ impl PassphraseKeyStore {
     ) -> Result<PathBuf, Error> {
         let filepath = self.join_path(filename);
         let json_value = key.to_json(password, self.scrypt_type);
+        let json_bytes =
+            serde_json::to_vec(&json_value).map_err(|err| Error::Io(err.to_string()))?;
 
-        #[cfg(unix)]
-        let mut file = {
-            let mut open_option = fs::OpenOptions::new();
-            open_option
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .append(false)
-                .mode(0o600)
-                .open(&filepath)
-        }?;
+        let dir = filepath
+            .parent()
+            .ok_or_else(|| Error::Io(format!("Invalid keystore path: {}", filepath.display())))?;
+        let (tmp_path, mut file) = create_temp_file(dir, &filepath)?;
 
-        #[cfg(not(unix))]
-        let mut file = fs::File::create(&filepath)?;
+        let write_result = file
+            .write_all(&json_bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|err| Error::Io(err.to_string()));
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
 
-        serde_json::to_writer(&mut file, &json_value).map_err(|err| Error::Io(err.to_string()))?;
+        if let Err(err) = fs::rename(&tmp_path, &filepath) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Io(err.to_string()));
+        }
+        sync_dir(dir);
+
         Ok(filepath)
     }
 
@@ -457,6 +467,42 @@ impl PassphraseKeyStore {
         }
     }
 }
+
+/// Creates a new, empty temporary file next to `filepath` with owner-only permissions.
+fn create_temp_file(dir: &Path, filepath: &Path) -> Result<(PathBuf, fs::File), Error> {
+    let file_name = filepath
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("keystore");
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    loop {
+        let tmp_name = format!(".{}.{}.{}.tmp", file_name, pid, attempt);
+        let tmp_path = dir.join(tmp_name);
+        let mut open_option = fs::OpenOptions::new();
+        open_option.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        open_option.mode(0o600);
+        match open_option.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1024 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(Error::Io(err.to_string())),
+        }
+    }
+}
+
+/// Persists the directory entry after a rename. Errors are ignored.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 #[derive(Debug, Clone, Copy)]
 pub enum KeyTimeout {
