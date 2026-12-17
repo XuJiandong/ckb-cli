@@ -5,7 +5,6 @@ use std::convert::TryInto;
 use std::sync::Arc;
 
 use ckb_error::OtherError;
-use ckb_hash::new_blake2b;
 use ckb_jsonrpc_types as rpc_types;
 use ckb_mock_tx_types::{MockResourceLoader, MockTransaction, Resource};
 use ckb_script::{TransactionScriptsVerifier, TxVerifyEnv};
@@ -15,12 +14,13 @@ use ckb_types::core::HeaderBuilder;
 use ckb_types::{
     bytes::Bytes,
     core::{cell::resolve_transaction, Capacity, Cycle, ScriptHashType},
-    packed::{Byte32, CellInput, CellOutput, OutPoint, Script, WitnessArgs},
+    packed::{Byte32, CellInput, CellOutput, OutPoint, Script},
     prelude::*,
     H160, H256,
 };
 
 use crate::utils::genesis_info::GenesisInfo;
+use crate::utils::tx_helper::{build_sighash_init_witness_with_sig_len, build_sighash_message};
 
 pub struct MockTransactionHelper<'a> {
     pub mock_tx: &'a mut MockTransaction,
@@ -237,31 +237,14 @@ impl<'a> MockTransactionHelper<'a> {
             }
         }
 
+        let input_size = tx.inputs().len();
         let mut rpc_tx: rpc_types::Transaction = self.mock_tx.tx.clone().into();
         for (lock_arg, idxs) in input_group.into_iter() {
             let init_witness_idx = idxs[0];
-            let init_witness = if witnesses[init_witness_idx].raw_data().is_empty() {
-                WitnessArgs::default()
-            } else {
-                WitnessArgs::from_slice(witnesses[init_witness_idx].raw_data().as_ref())
-                    .map_err(|err| err.to_string())?
-            };
-            let init_witness = init_witness
-                .as_builder()
-                .lock(Some(Bytes::from(vec![0u8; 65])).pack())
-                .build();
-            let mut blake2b = new_blake2b();
-            blake2b.update(tx.hash().as_slice());
-            blake2b.update(&(init_witness.as_bytes().len() as u64).to_le_bytes());
-            blake2b.update(&init_witness.as_bytes());
-            for idx in idxs.iter().skip(1).cloned() {
-                let other_witness = &witnesses[idx];
-                blake2b.update(&(other_witness.len() as u64).to_le_bytes());
-                blake2b.update(&other_witness.raw_data());
-            }
-            let mut message = [0u8; 32];
-            blake2b.finalize(&mut message);
-            let message = H256::from(message);
+            let init_witness =
+                build_sighash_init_witness_with_sig_len(&witnesses[init_witness_idx], None, 65)?;
+            let message =
+                build_sighash_message(&tx.hash(), input_size, &idxs, &witnesses, &init_witness);
 
             witnesses[init_witness_idx] = init_witness.as_bytes().pack();
             rpc_tx.witnesses = witnesses
@@ -494,6 +477,133 @@ mod test {
             tx.inputs().len(),
             tx.witnesses().len(),
             "Witnesses not match inputs"
+        );
+        helper
+            .verify(u64::MAX, Loader)
+            .expect("Verify mock tx failed");
+    }
+
+    #[test]
+    fn test_complete_tx_with_extra_witnesses() {
+        let genesis_block: json_types::BlockView = serde_json::from_str(GENESIS_JSON).unwrap();
+        let genesis_block: BlockView = genesis_block.into();
+        let genesis_info = GenesisInfo::from_block(&genesis_block).unwrap();
+
+        let privkey = random_privkey();
+        let pubkey = secp256k1::PublicKey::from_secret_key(&SECP256K1, &privkey);
+        let lock_arg = H160::from_slice(&blake2b_256(&pubkey.serialize()[..])[0..20])
+            .expect("Generate hash(H160) from pubkey failed");
+        let lock_script = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(lock_arg.as_bytes().to_vec()).pack())
+            .build();
+
+        let mut mock_tx = MockTransaction::default();
+        let genesis_cellbase = genesis_block.transactions()[0].clone();
+        let (dep_group_output, dep_group_data) = genesis_block.transactions()[1]
+            .clone()
+            .output_with_data(0)
+            .unwrap();
+        let (secp_output, secp_data) = genesis_cellbase.output_with_data(1).unwrap();
+        let (secp_data_output, secp_data_data) = genesis_cellbase.output_with_data(3).unwrap();
+        mock_tx.mock_info.cell_deps.extend(vec![
+            MockCellDep {
+                cell_dep: genesis_info.sighash_dep(),
+                output: dep_group_output,
+                data: dep_group_data,
+                header: None,
+            },
+            MockCellDep {
+                cell_dep: CellDep::new_builder()
+                    .out_point(OutPoint::new(genesis_cellbase.hash(), 1))
+                    .build(),
+                output: secp_output,
+                data: secp_data,
+                header: None,
+            },
+            MockCellDep {
+                cell_dep: CellDep::new_builder()
+                    .out_point(OutPoint::new(genesis_cellbase.hash(), 3))
+                    .build(),
+                output: secp_data_output,
+                data: secp_data_data,
+                header: None,
+            },
+        ]);
+
+        // One input, two witnesses: witnesses[1] is an extra witness that must
+        // be included in the sighash.
+        let out_point = OutPoint::new(h256!("0xff01").pack(), 0);
+        let input = CellInput::new(out_point, 0);
+        mock_tx.mock_info.inputs.push({
+            let output = CellOutput::new_builder()
+                .capacity(capacity_bytes!(200).pack())
+                .lock(lock_script.clone())
+                .build();
+            MockInput {
+                input: input.clone(),
+                output,
+                data: Bytes::default(),
+                header: None,
+            }
+        });
+        let output = CellOutput::new_builder()
+            .capacity(capacity_bytes!(120).pack())
+            .lock(lock_script)
+            .build();
+        mock_tx.tx = mock_tx
+            .tx
+            .as_advanced_builder()
+            .input(input)
+            .output(output)
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(Bytes::new().pack())
+            .witness(Bytes::from(vec![0xaa; 32]).pack())
+            .build()
+            .data();
+
+        let signer = |target_lock_arg: &H160, tx_hash_hash: &H256, _tx: &rpc_types::Transaction| {
+            if &lock_arg != target_lock_arg {
+                return Err(String::from("lock arg not match"));
+            }
+            let message = secp256k1::Message::from_digest_slice(tx_hash_hash.as_bytes())
+                .expect("Convert to secp256k1 message failed");
+            let signature = SECP256K1.sign_ecdsa_recoverable(&message, &privkey);
+            let (recov_id, data) = signature.serialize_compact();
+            let mut signature_bytes = [0u8; 65];
+            signature_bytes[0..64].copy_from_slice(&data[0..64]);
+            signature_bytes[64] = i32::from(recov_id) as u8;
+            Ok(signature_bytes)
+        };
+
+        struct Loader;
+        impl MockResourceLoader for Loader {
+            fn get_header(&mut self, hash: H256) -> Result<Option<HeaderView>, String> {
+                Err(format!("Can not call header getter, hash={:?}", hash))
+            }
+            fn get_live_cell(
+                &mut self,
+                out_point: OutPoint,
+            ) -> Result<Option<(CellOutput, Bytes, Option<Byte32>)>, String> {
+                Err(format!(
+                    "Can not call live cell getter, out_point={:?}",
+                    out_point
+                ))
+            }
+        }
+        let mut helper = MockTransactionHelper::new(&mut mock_tx);
+        helper
+            .complete_tx(None, &genesis_info, signer, |out_point| {
+                Loader.get_live_cell(out_point)
+            })
+            .expect("Complete mock tx failed");
+        let tx = helper.mock_tx.core_transaction();
+        assert_eq!(tx.inputs().len(), 1);
+        assert_eq!(tx.witnesses().len(), 2);
+        assert_eq!(
+            tx.witnesses().get(1).unwrap().raw_data().as_ref(),
+            &[0xaa; 32]
         );
         helper
             .verify(u64::MAX, Loader)

@@ -564,24 +564,28 @@ pub fn check_lock_script(
     }
 }
 
-pub fn build_signature<
-    S: FnMut(&H256, &rpc_types::Transaction) -> Result<[u8; SECP_SIGNATURE_SIZE], String>,
->(
-    tx: &TransactionView,
-    input_size: usize,
-    input_group_idxs: &[usize],
-    witnesses: &[packed::Bytes],
+/// Build the WitnessArgs used as the group's initial witness while computing
+/// the sighash message: the lock field is padded with zeroed signature bytes
+/// (the multisig form for multisig locks).
+pub fn build_sighash_init_witness(
+    witness: &packed::Bytes,
     multisig_config_opt: Option<&MultisigConfig>,
-    mut signer: S,
-) -> Result<Bytes, String> {
-    let init_witness_idx = input_group_idxs[0];
-    let init_witness = if witnesses[init_witness_idx].raw_data().is_empty() {
+) -> Result<WitnessArgs, String> {
+    build_sighash_init_witness_with_sig_len(witness, multisig_config_opt, SECP_SIGNATURE_SIZE)
+}
+
+/// Same as [`build_sighash_init_witness`], but with an explicit placeholder
+/// length for the lock field of the non-multisig form.
+pub fn build_sighash_init_witness_with_sig_len(
+    witness: &packed::Bytes,
+    multisig_config_opt: Option<&MultisigConfig>,
+    sig_len: usize,
+) -> Result<WitnessArgs, String> {
+    let init_witness = if witness.raw_data().is_empty() {
         WitnessArgs::default()
     } else {
-        WitnessArgs::from_slice(witnesses[init_witness_idx].raw_data().as_ref())
-            .map_err(|err| err.to_string())?
+        WitnessArgs::from_slice(witness.raw_data().as_ref()).map_err(|err| err.to_string())?
     };
-
     let init_witness = if let Some(multisig_config) = multisig_config_opt {
         let lock_without_sig = {
             let sig_len = (multisig_config.threshold() as usize) * SECP_SIGNATURE_SIZE;
@@ -596,12 +600,28 @@ pub fn build_signature<
     } else {
         init_witness
             .as_builder()
-            .lock(Some(Bytes::from(vec![0u8; SECP_SIGNATURE_SIZE])).pack())
+            .lock(Some(Bytes::from(vec![0u8; sig_len])).pack())
             .build()
     };
+    Ok(init_witness)
+}
 
+/// Compute the sighash message of one input group (e.g. all sighash inputs
+/// sharing the same lock args).
+///
+/// `init_witness` must already contain the zeroed lock field placeholder.
+/// `input_size` is the number of inputs: witnesses at indices >= `input_size`
+/// are the extra (non-input) witnesses and are hashed after the group
+/// witnesses, as required by the standard sighash lock.
+pub fn build_sighash_message(
+    tx_hash: &Byte32,
+    input_size: usize,
+    input_group_idxs: &[usize],
+    witnesses: &[packed::Bytes],
+    init_witness: &WitnessArgs,
+) -> H256 {
     let mut blake2b = new_blake2b();
-    blake2b.update(tx.hash().as_slice());
+    blake2b.update(tx_hash.as_slice());
     blake2b.update(&(init_witness.as_bytes().len() as u64).to_le_bytes());
     blake2b.update(&init_witness.as_bytes());
     for idx in input_group_idxs.iter().skip(1).cloned() {
@@ -615,7 +635,29 @@ pub fn build_signature<
     }
     let mut message = [0u8; 32];
     blake2b.finalize(&mut message);
-    let message = H256::from(message);
+    H256::from(message)
+}
+
+pub fn build_signature<
+    S: FnMut(&H256, &rpc_types::Transaction) -> Result<[u8; SECP_SIGNATURE_SIZE], String>,
+>(
+    tx: &TransactionView,
+    input_size: usize,
+    input_group_idxs: &[usize],
+    witnesses: &[packed::Bytes],
+    multisig_config_opt: Option<&MultisigConfig>,
+    mut signer: S,
+) -> Result<Bytes, String> {
+    let init_witness_idx = input_group_idxs[0];
+    let init_witness =
+        build_sighash_init_witness(&witnesses[init_witness_idx], multisig_config_opt)?;
+    let message = build_sighash_message(
+        &tx.hash(),
+        input_size,
+        input_group_idxs,
+        witnesses,
+        &init_witness,
+    );
     let mut new_witnesses = witnesses.to_vec();
     new_witnesses[init_witness_idx] = init_witness.as_bytes().pack();
     let new_tx = tx
