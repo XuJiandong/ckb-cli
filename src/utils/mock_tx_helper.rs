@@ -178,12 +178,17 @@ impl<'a> MockTransactionHelper<'a> {
             Ok(())
         };
         for input in tx.inputs().into_iter() {
-            let lock = self.get_input_cell(&input, &mut live_cell_getter)?.0.lock();
-            let hash_type = lock
-                .hash_type()
-                .try_into()
-                .map_err(|err: OtherError| err.to_string())?;
-            insert_dep(hash_type, &lock.code_hash())?;
+            let output = self.get_input_cell(&input, &mut live_cell_getter)?.0;
+            for script in [Some(output.lock()), output.type_().to_opt()]
+                .into_iter()
+                .flatten()
+            {
+                let hash_type = script
+                    .hash_type()
+                    .try_into()
+                    .map_err(|err: OtherError| err.to_string())?;
+                insert_dep(hash_type, &script.code_hash())?;
+            }
         }
         for output in tx.outputs().into_iter() {
             if let Some(script) = output.type_().to_opt() {
@@ -194,14 +199,11 @@ impl<'a> MockTransactionHelper<'a> {
                 insert_dep(hash_type, &script.code_hash())?;
             }
         }
+        let existing_cell_deps = tx.cell_deps().into_iter().collect::<HashSet<_>>();
         let new_cell_deps = tx
             .cell_deps()
             .into_iter()
-            .chain(
-                cell_deps
-                    .difference(&tx.cell_deps().into_iter().collect())
-                    .cloned(),
-            )
+            .chain(cell_deps.difference(&existing_cell_deps).cloned())
             .collect::<Vec<_>>();
         self.mock_tx.tx = self
             .mock_tx
