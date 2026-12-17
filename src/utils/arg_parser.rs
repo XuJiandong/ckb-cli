@@ -454,51 +454,57 @@ impl AddressParser {
 
 impl ArgParser<Address> for AddressParser {
     fn parse(&self, input: &str) -> Result<Address, String> {
-        if let Ok(address) = Address::from_str(input) {
-            if matches!(address.network(), NetworkType::Staging | NetworkType::Dev)
-                && address.payload().is_short_acp()
-            {
-                return Err("only mainnet(line) and testnet(aggron) support short format anone-can-pay address".to_string());
+        let address = match Address::from_str(input) {
+            Ok(address) => address,
+            Err(err) => {
+                let prefix = input.chars().take(3).collect::<String>();
+                let network = NetworkType::from_prefix(prefix.as_str())
+                    .ok_or_else(|| format!("Invalid address prefix: {}", prefix))?;
+                let old_address = OldAddress::from_input(network, input)
+                    .map_err(|old_err| format!("{}; {}", err, old_err))?;
+                let payload = AddressPayload::from_pubkey_hash(old_address.hash().clone());
+                Address::new(network, payload, false)
             }
+        };
 
-            if let Some(network) = self.network {
-                if address.network().to_prefix() != network.to_prefix() {
-                    return Err(format!(
-                        "Invalid network: {}, expected: {}",
-                        address.network().to_prefix(),
-                        network.to_prefix(),
-                    ));
-                }
-            }
-            let payload = address.payload();
-            if let Some(expected_code_hash) = self.code_hash.as_ref() {
-                let code_hash: H256 = payload.code_hash(Some(address.network())).unpack();
-                if *expected_code_hash != code_hash {
-                    return Err(format!(
-                        "Invalid address code hash: {:#x}, expected code hash: {:#x}",
-                        code_hash, expected_code_hash
-                    ));
-                }
-            }
-            if let Some(expected_hash_type) = self.hash_type {
-                let hash_type = payload.hash_type();
-                if expected_hash_type != hash_type {
-                    return Err(format!(
-                        "Invalid address hash type: {:?}, expected hash type: {:?}",
-                        hash_type, expected_hash_type
-                    ));
-                }
-            }
-            return Ok(address);
+        if matches!(address.network(), NetworkType::Staging | NetworkType::Dev)
+            && address.payload().is_short_acp()
+        {
+            return Err(
+                "only mainnet(line) and testnet(aggron) support short format anone-can-pay address"
+                    .to_string(),
+            );
         }
 
-        // Fallback to old format address (TODO: move this logic to upper level)
-        let prefix = input.chars().take(3).collect::<String>();
-        let network = NetworkType::from_prefix(prefix.as_str())
-            .ok_or_else(|| format!("Invalid address prefix: {}", prefix))?;
-        let old_address = OldAddress::from_input(network, input)?;
-        let payload = AddressPayload::from_pubkey_hash(old_address.hash().clone());
-        Ok(Address::new(NetworkType::Testnet, payload, false))
+        if let Some(network) = self.network {
+            if address.network().to_prefix() != network.to_prefix() {
+                return Err(format!(
+                    "Invalid network: {}, expected: {}",
+                    address.network().to_prefix(),
+                    network.to_prefix(),
+                ));
+            }
+        }
+        let payload = address.payload();
+        if let Some(expected_code_hash) = self.code_hash.as_ref() {
+            let code_hash: H256 = payload.code_hash(Some(address.network())).unpack();
+            if *expected_code_hash != code_hash {
+                return Err(format!(
+                    "Invalid address code hash: {:#x}, expected code hash: {:#x}",
+                    code_hash, expected_code_hash
+                ));
+            }
+        }
+        if let Some(expected_hash_type) = self.hash_type {
+            let hash_type = payload.hash_type();
+            if expected_hash_type != hash_type {
+                return Err(format!(
+                    "Invalid address hash type: {:?}, expected hash type: {:?}",
+                    hash_type, expected_hash_type
+                ));
+            }
+        }
+        Ok(address)
     }
 }
 
@@ -744,5 +750,52 @@ mod tests {
                 true,
             ))
         )
+    }
+
+    #[test]
+    fn legacy_address_goes_through_network_and_script_checks() {
+        let legacy_testnet = "ckt1q9gry5zgughh7wzcxzn4u59t0lzl6np4ky60r6ztpw69rl";
+        let legacy_mainnet = "ckb1q9gry5zgughh7wzcxzn4u59t0lzl6np4ky60r6zttjzljd";
+
+        // Legacy addresses keep the network parsed from their prefix
+        let parsed = AddressParser::default().parse(legacy_mainnet).unwrap();
+        assert_eq!(parsed.network(), NetworkType::Mainnet);
+        let parsed = AddressParser::default().parse(legacy_testnet).unwrap();
+        assert_eq!(parsed.network(), NetworkType::Testnet);
+
+        // Configured network is enforced for legacy addresses
+        let err = AddressParser::default()
+            .set_network(NetworkType::Mainnet)
+            .parse(legacy_testnet)
+            .unwrap_err();
+        assert!(err.contains("Invalid network"), "{}", err);
+        let err = AddressParser::default()
+            .set_network(NetworkType::Testnet)
+            .parse(legacy_mainnet)
+            .unwrap_err();
+        assert!(err.contains("Invalid network"), "{}", err);
+        assert!(AddressParser::default()
+            .set_network(NetworkType::Mainnet)
+            .parse(legacy_mainnet)
+            .is_ok());
+
+        // Code hash and hash type checks apply to legacy addresses
+        // Legacy addresses are sighash addresses, so new_sighash() accepts them
+        assert!(AddressParser::new_sighash()
+            .set_network(NetworkType::Testnet)
+            .parse(legacy_testnet)
+            .is_ok());
+        let err = AddressParser::new(None, Some(SIGHASH_TYPE_HASH), Some(ScriptHashType::Data))
+            .parse(legacy_testnet)
+            .unwrap_err();
+        assert!(err.contains("Invalid address hash type"), "{}", err);
+        assert!(AddressParser::new(None, Some(SIGHASH_TYPE_HASH), None)
+            .set_network(NetworkType::Testnet)
+            .parse(legacy_testnet)
+            .is_ok());
+        let err = AddressParser::new(None, Some(H256::default()), None)
+            .parse(legacy_testnet)
+            .unwrap_err();
+        assert!(err.contains("Invalid address code hash"), "{}", err);
     }
 }
