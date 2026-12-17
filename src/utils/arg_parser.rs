@@ -505,9 +505,59 @@ impl ArgParser<Address> for AddressParser {
 /// Default unit CKB format: xxx.xxxxx
 pub struct CapacityParser;
 
+/// Parse a human readable capacity ("100", "100.5", "100.00000001") into shannons.
+///
+/// Unlike `HumanCapacity::from_str` from ckb-sdk (which silently ignores any
+/// text after the second '.'-separated segment and performs unchecked
+/// arithmetic), this parser requires the whole input to be consumed and
+/// rejects values that overflow `u64`.
+pub fn parse_human_capacity(input: &str) -> Result<HumanCapacity, String> {
+    const ONE_CKB: u64 = 100_000_000;
+
+    let input = input.trim();
+    let mut parts = input.split('.');
+    let ckb_part = parts.next().unwrap_or_default();
+    let shannon_part = parts.next();
+    if parts.next().is_some() {
+        return Err(format!("Invalid capacity: {} (too many '.')", input));
+    }
+
+    let ckb: u64 = ckb_part
+        .parse()
+        .map_err(|err| format!("Invalid capacity: {}, error: {}", input, err))?;
+    let ckb_shannons = ckb
+        .checked_mul(ONE_CKB)
+        .ok_or_else(|| format!("Invalid capacity: {}, value overflow", input))?;
+
+    let shannons = match shannon_part {
+        None => 0u64,
+        Some(shannon_part) => {
+            let shannon_part = shannon_part.trim();
+            if shannon_part.len() > 8 {
+                return Err(format!(
+                    "Invalid capacity: {}, decimal part too long: {}",
+                    input,
+                    shannon_part.len()
+                ));
+            }
+            let shannon: u64 = shannon_part
+                .parse()
+                .map_err(|err| format!("Invalid capacity: {}, error: {}", input, err))?;
+            shannon
+                .checked_mul(10u64.pow(8 - shannon_part.len() as u32))
+                .ok_or_else(|| format!("Invalid capacity: {}, value overflow", input))?
+        }
+    };
+
+    ckb_shannons
+        .checked_add(shannons)
+        .ok_or_else(|| format!("Invalid capacity: {}, value overflow", input))
+        .map(HumanCapacity)
+}
+
 impl ArgParser<HumanCapacity> for CapacityParser {
     fn parse(&self, input: &str) -> Result<HumanCapacity, String> {
-        HumanCapacity::from_str(input)
+        parse_human_capacity(input)
     }
 }
 
@@ -641,6 +691,29 @@ mod tests {
         assert_eq!(HexParser.parse("3a6665"), Ok(vec![0x3a, 0x66, 0x65]));
         assert!(HexParser.parse("0x3a665").is_err());
         assert!(HexParser.parse("abcdefghi").is_err());
+    }
+
+    #[test]
+    fn test_capacity() {
+        let parse = |s: &str| CapacityParser.parse(s).map(|c| c.0);
+        assert_eq!(parse("100"), Ok(100 * 100_000_000));
+        assert_eq!(parse("100.5"), Ok(100_5000_0000));
+        assert_eq!(parse("0.00000001"), Ok(1));
+        assert_eq!(parse(" 100.5 "), Ok(100_5000_0000));
+        assert_eq!(parse("184467440737.09551615"), Ok(u64::MAX));
+        // Trailing garbage / extra decimal points must be rejected.
+        assert!(parse("100.5.1").is_err());
+        assert!(parse("100.").is_err());
+        assert!(parse(".5").is_err());
+        assert!(parse("1..5").is_err());
+        // More than one shannon cannot be represented.
+        assert!(parse("0.000000001").is_err());
+        assert!(parse("1.123456789").is_err());
+        // Overflow beyond u64::MAX (would wrap around with unchecked arithmetic).
+        assert!(parse("184467440737.09551616").is_err());
+        assert!(parse("184467440738").is_err());
+        assert!(parse("18446744073709551615").is_err());
+        assert!(parse("184467440737.1").is_err());
     }
 
     #[test]
