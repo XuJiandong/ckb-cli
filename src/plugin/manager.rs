@@ -55,6 +55,15 @@ pub struct PluginManager {
     _jsonrpc_id: Arc<AtomicU64>,
 }
 
+impl std::fmt::Debug for PluginManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginManager")
+            .field("keystore_dir", &self.keystore_dir)
+            .field("plugin_dir", &self.plugin_dir)
+            .finish()
+    }
+}
+
 pub type PluginHandler = Sender<Request<(u64, PluginRequest), (u64, PluginResponse)>>;
 pub type ServiceHandler = Sender<Request<ServiceRequest, ServiceResponse>>;
 
