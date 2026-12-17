@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -310,6 +311,10 @@ impl KeyStore {
             let path = entry.path();
             if path.is_file() {
                 let filename = path.file_name().and_then(OsStr::to_str).expect("file_name");
+                // Hidden files (such as temporary files created by `store_key`) are not keystores.
+                if filename.starts_with('.') {
+                    continue;
+                }
                 if let Some((hash160, ckb_root_opt)) = filename
                     .rsplit_once("--")
                     .map(|x| x.1)
@@ -419,6 +424,11 @@ impl PassphraseKeyStore {
     }
 
     // Writes and encrypts the key.
+    //
+    // The replacement is written to a permission-restricted temporary file in the same
+    // directory, synced to disk, and then atomically renamed over the destination. This
+    // guarantees that an existing key file (e.g. during a password update) is never
+    // truncated in place, so a disk-full error or a crash cannot destroy the only copy.
     fn store_key<P: AsRef<Path>>(
         &self,
         filename: P,
@@ -427,24 +437,32 @@ impl PassphraseKeyStore {
     ) -> Result<PathBuf, Error> {
         let filepath = self.join_path(filename);
         let json_value = key.to_json(password, self.scrypt_type);
+        let json_bytes =
+            serde_json::to_vec(&json_value).map_err(|err| Error::Io(err.to_string()))?;
 
-        #[cfg(unix)]
-        let mut file = {
-            let mut open_option = fs::OpenOptions::new();
-            open_option
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .append(false)
-                .mode(0o600)
-                .open(&filepath)
-        }?;
+        let dir = filepath
+            .parent()
+            .ok_or_else(|| Error::Io(format!("Invalid keystore path: {}", filepath.display())))?;
+        let (tmp_path, mut file) = create_temp_file(dir, &filepath)?;
 
-        #[cfg(not(unix))]
-        let mut file = fs::File::create(&filepath)?;
+        let write_result = file
+            .write_all(&json_bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|err| Error::Io(err.to_string()));
+        // Close the handle before renaming, as required on Windows.
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
 
-        serde_json::to_writer(&mut file, &json_value).map_err(|err| Error::Io(err.to_string()))?;
+        if let Err(err) = fs::rename(&tmp_path, &filepath) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Io(err.to_string()));
+        }
+        // Best-effort: persist the directory entry so the rename survives a crash.
+        sync_dir(dir);
+
         Ok(filepath)
     }
 
@@ -457,6 +475,48 @@ impl PassphraseKeyStore {
         }
     }
 }
+
+/// Creates a new, empty temporary file next to `filepath` with owner-only permissions.
+///
+/// The file name deliberately avoids the `<anything>--<40 hex chars>` pattern used by
+/// keystore files, so an in-flight temporary file is never picked up as an account by
+/// `refresh_dir`. `create_new(true)` guarantees an existing file (or a leftover temporary
+/// file from a previous crash) is never overwritten.
+fn create_temp_file(dir: &Path, filepath: &Path) -> Result<(PathBuf, fs::File), Error> {
+    let file_name = filepath
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("keystore");
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    loop {
+        let tmp_name = format!(".{}.{}.{}.tmp", file_name, pid, attempt);
+        let tmp_path = dir.join(tmp_name);
+        let mut open_option = fs::OpenOptions::new();
+        open_option.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        open_option.mode(0o600);
+        match open_option.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1024 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(Error::Io(err.to_string())),
+        }
+    }
+}
+
+/// Persists the directory entry after a rename. Errors (e.g. filesystems that do not
+/// support directory syncing) are ignored, as this is only a durability optimization.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 #[derive(Debug, Clone, Copy)]
 pub enum KeyTimeout {
@@ -937,6 +997,97 @@ mod tests {
     use super::*;
     use ckb_sdk::Address;
     use ckb_types::{h160, h256};
+
+    fn temp_keystore_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ckb-signer-keystore-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_update_password_is_atomic_and_leaves_no_temp_files() {
+        let dir = temp_keystore_dir();
+        let mut keystore = KeyStore::from_dir(dir.clone(), ScryptType::Light).unwrap();
+        let hash160 = keystore.new_account(b"old-password").unwrap();
+        let filepath = keystore.get_filepath(&hash160).unwrap();
+        let before = fs::read(&filepath).unwrap();
+
+        keystore
+            .update(&hash160, b"old-password", b"new-password")
+            .unwrap();
+
+        // The key file is replaced in place at the same path; the old password no longer
+        // decrypts it and the new password does.
+        assert_eq!(keystore.get_filepath(&hash160).unwrap(), filepath);
+        assert!(keystore.export_key(&hash160, b"old-password").is_err());
+        assert!(keystore.export_key(&hash160, b"new-password").is_ok());
+        assert_ne!(fs::read(&filepath).unwrap(), before);
+
+        // No temporary files are left behind and no extra account is discovered.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_str().is_some_and(|n| n.ends_with(".tmp")))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+        keystore.refresh_dir().unwrap();
+        assert_eq!(keystore.files.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_temp_files_are_ignored_by_refresh_dir() {
+        let dir = temp_keystore_dir();
+        let hash160 = h160!("0xf52462cb98211b44c8e6ccf46866cf0e9f83a857");
+        // Leftover temp file from an interrupted write: hidden name, may end in a
+        // keystore-like suffix and must not be discovered as an account.
+        let tmp_name = format!(
+            ".UTC--2024-01-01T00-00-00.000000000Z--{:x}.123.0.tmp",
+            hash160
+        );
+        fs::write(dir.join(tmp_name), b"{}").unwrap();
+        let mut keystore = KeyStore::from_dir(dir.clone(), ScryptType::Light).unwrap();
+        keystore.refresh_dir().unwrap();
+        assert!(keystore.files.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_failed_store_key_cleans_up_temp_and_preserves_destination() {
+        let dir = temp_keystore_dir();
+        let mut keystore = KeyStore::from_dir(dir.clone(), ScryptType::Light).unwrap();
+        let hash160 = keystore.new_account(b"old-password").unwrap();
+        let filepath = keystore.get_filepath(&hash160).unwrap();
+
+        let key = keystore
+            .storage
+            .get_key(&hash160, &filepath, b"old-password")
+            .unwrap();
+
+        // Force the rename step to fail by putting a non-empty directory at the
+        // destination path.
+        let dest = dir.join("collision");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("occupied"), b"x").unwrap();
+        let result = keystore.storage.store_key(&dest, &key, b"new-password");
+        assert!(
+            result.is_err(),
+            "rename onto a non-empty directory must fail"
+        );
+
+        // No temporary files are left behind after the failed store_key.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_str().is_some_and(|n| n.ends_with(".tmp")))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+        // The destination directory is untouched.
+        assert!(dest.join("occupied").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_derived_key_set() {
