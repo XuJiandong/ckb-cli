@@ -18,6 +18,14 @@ pub struct HttpRpcClient {
     client: RawHttpRpcClient,
 }
 
+impl std::fmt::Debug for HttpRpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRpcClient")
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
 impl HttpRpcClient {
     pub fn new(url: String) -> HttpRpcClient {
         let client = RawHttpRpcClient::new_with_cookie(url.as_str());

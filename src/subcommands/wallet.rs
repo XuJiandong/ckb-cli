@@ -241,43 +241,59 @@ impl<'a> WalletSubCommand<'a> {
         let from_lock_arg =
             h160_from_slice(from_address.payload().args().as_ref(), "from-address")?;
         let mut path_map: HashMap<H160, DerivationPath> = Default::default();
-        let (change_address_payload, change_path) =
-            if let Some(last_change_address) = last_change_address_opt.as_ref() {
-                // Behave like HD wallet
-                let change_last = h160_from_slice(
-                    last_change_address.payload().args().as_ref(),
-                    "change-address",
-                )?;
-                let key_set = self.plugin_mgr.keystore_handler().derived_key_set(
-                    from_lock_arg.clone(),
-                    receiving_address_length,
-                    change_last.clone(),
-                    DERIVE_CHANGE_ADDRESS_MAX_LEN,
-                    None,
-                )?;
-                let mut change_path_opt = None;
-                for (path, hash160) in key_set.external.into_iter().chain(key_set.change) {
-                    if hash160 == change_last {
-                        change_path_opt = Some(path.clone());
-                    }
-                    path_map.insert(hash160.clone(), path);
-                    let payload = AddressPayload::from_pubkey_hash(hash160);
-                    lock_scripts.push((
-                        Script::from(&payload),
-                        sighash_placeholder_witness.clone(),
-                        Default::default(),
-                    ));
+        let (change_address_payload, change_path) = if let Some(last_change_address) =
+            last_change_address_opt.as_ref()
+        {
+            // Behave like HD wallet
+            let change_last = h160_from_slice(
+                last_change_address.payload().args().as_ref(),
+                "change-address",
+            )?;
+            let key_set = self.plugin_mgr.keystore_handler().derived_key_set(
+                from_lock_arg.clone(),
+                receiving_address_length,
+                change_last.clone(),
+                DERIVE_CHANGE_ADDRESS_MAX_LEN,
+                None,
+            )?;
+            let mut change_path_opt = None;
+            let mut derived_change_script_opt = None;
+            for (path, hash160) in key_set.external.into_iter().chain(key_set.change) {
+                // Build the change lock from the matched derived pubkey hash (standard
+                // sighash lock), never from the user supplied lock script.
+                let payload = AddressPayload::from_pubkey_hash(hash160.clone());
+                let lock_script = Script::from(&payload);
+                if hash160 == change_last {
+                    change_path_opt = Some(path.clone());
+                    derived_change_script_opt = Some(lock_script.clone());
                 }
-                (
-                    last_change_address.payload().clone(),
-                    change_path_opt.expect("change path not exists"),
-                )
-            } else {
-                (
-                    from_address.payload().clone(),
-                    self.plugin_mgr.root_key_path(from_lock_arg.clone())?,
-                )
-            };
+                path_map.insert(hash160, path);
+                lock_scripts.push((
+                    lock_script,
+                    sighash_placeholder_witness.clone(),
+                    Default::default(),
+                ));
+            }
+            let change_path = change_path_opt.expect("change path not exists");
+            let derived_change_script = derived_change_script_opt.expect("change path not exists");
+            // The user provided address must use exactly the standard sighash lock of the
+            // matched derived key; same args with another lock script (e.g. different
+            // code hash or hash type) would lock the change cell with a script that the
+            // derived private key cannot unlock.
+            let provided_change_script = Script::from(last_change_address.payload());
+            if provided_change_script != derived_change_script {
+                return Err(format!(
+                        "Invalid change-address: lock script {:?} does not match the standard sighash lock {:?} of the derived key",
+                        provided_change_script, derived_change_script
+                    ));
+            }
+            (derived_change_script, change_path)
+        } else {
+            (
+                Script::from(&from_address_payload),
+                self.plugin_mgr.root_key_path(from_lock_arg.clone())?,
+            )
+        };
 
         let get_signer = || -> Result<Box<dyn Signer>, String> {
             if let Some(privkey) = from_privkey.as_ref() {
@@ -382,7 +398,7 @@ impl<'a> WalletSubCommand<'a> {
         }
 
         Ok(TransferFunding {
-            change: Script::from(&change_address_payload),
+            change: change_address_payload,
             provider: CapacityProvider::new(lock_scripts),
             unlockers,
         })
@@ -749,6 +765,14 @@ struct TransferFunding {
     unlockers: HashMap<ScriptId, Box<dyn ScriptUnlocker>>,
 }
 
+impl std::fmt::Debug for TransferFunding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferFunding")
+            .field("change", &self.change)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TransferArgs {
     pub privkey_path: Option<String>,
@@ -770,4 +794,149 @@ pub struct TransferArgs {
 pub struct LiveCell {
     pub info: LiveCellInfo,
     pub mature: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use ckb_signer::MasterPrivKey;
+
+    use super::*;
+    use crate::plugin::PluginManager;
+    use crate::utils::rpc::HttpRpcClient;
+
+    const TEST_NETWORK: ckb_sdk::NetworkType = ckb_sdk::NetworkType::Testnet;
+
+    struct TestEnv {
+        dir: PathBuf,
+        plugin_mgr: PluginManager,
+        rpc_client: HttpRpcClient,
+        from_lock_arg: H160,
+        change_lock_arg: H160,
+    }
+
+    impl TestEnv {
+        fn new(name: &str) -> TestEnv {
+            let dir = std::env::temp_dir().join(format!(
+                "ckb-cli-wallet-test-{}-{}",
+                name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test dir");
+            let plugin_mgr = PluginManager::init(&dir, "http://127.0.0.1:8114".to_string())
+                .expect("init plugin mgr");
+            let master = MasterPrivKey::from_bytes([7u8; 64]).expect("master private key");
+            let from_lock_arg = plugin_mgr
+                .keystore_handler()
+                .import_key(master, Some(String::new()))
+                .expect("import key");
+            let change_lock_arg = plugin_mgr
+                .keystore_handler()
+                .derived_key_set_by_index(from_lock_arg.clone(), 0, 1, 0, 1, None)
+                .expect("derived key set")
+                .change
+                .get(0)
+                .expect("first change key")
+                .1
+                .clone();
+            let rpc_client = HttpRpcClient::new("http://127.0.0.1:8114".to_string());
+            TestEnv {
+                dir,
+                plugin_mgr,
+                rpc_client,
+                from_lock_arg,
+                change_lock_arg,
+            }
+        }
+
+        fn funding(&mut self, change_address: Address) -> Result<TransferFunding, String> {
+            let from_address = Address::new(
+                TEST_NETWORK,
+                AddressPayload::from_pubkey_hash(self.from_lock_arg.clone()),
+                false,
+            );
+            let args = TransferArgs {
+                privkey_path: None,
+                from_account: Some(self.from_lock_arg.to_string()),
+                from_locked_address: None,
+                password: Some(String::new()),
+                capacity: "10".to_string(),
+                fee_rate: "1000".to_string(),
+                force_small_change_as_fee: None,
+                derive_receiving_address_length: Some("1000".to_string()),
+                derive_change_address: Some(change_address.to_string()),
+                to_address: from_address.to_string(),
+                to_data: None,
+                is_type_id: false,
+                skip_check_to_address: false,
+            };
+            WalletSubCommand::new(&mut self.rpc_client, &mut self.plugin_mgr, None)
+                .transfer_funding(args, TEST_NETWORK)
+        }
+
+        fn change_address(&self) -> Address {
+            Address::new(
+                TEST_NETWORK,
+                AddressPayload::from_pubkey_hash(self.change_lock_arg.clone()),
+                false,
+            )
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn derive_change_address_accepts_standard_sighash_lock() {
+        let mut env = TestEnv::new("accept");
+        let expected_change = Script::from(&AddressPayload::from_pubkey_hash(
+            env.change_lock_arg.clone(),
+        ));
+        let funding = env
+            .funding(env.change_address())
+            .expect("standard sighash change address should be accepted");
+        assert_eq!(funding.change, expected_change);
+    }
+
+    #[test]
+    fn derive_change_address_rejects_same_args_different_code_hash() {
+        let mut env = TestEnv::new("different-code-hash");
+        let evil_payload = AddressPayload::new_full(
+            ScriptHashType::Data,
+            SIGHASH_TYPE_HASH.pack(),
+            Bytes::from(env.change_lock_arg.as_bytes().to_vec()),
+        );
+        let evil_address = Address::new(TEST_NETWORK, evil_payload, false);
+        // Same args as the derived change key, but a different lock script (hash_type /
+        // code_hash); must be rejected instead of being used as change lock.
+        let err = env
+            .funding(evil_address)
+            .expect_err("non sighash lock with matching args must be rejected");
+        assert!(
+            err.contains("does not match the standard sighash lock"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn derive_change_address_rejects_same_args_different_code_hash_type() {
+        let mut env = TestEnv::new("different-code-hash-type");
+        let other_code_hash = H256::from([0x11u8; 32]);
+        let payload = AddressPayload::new_full(
+            ScriptHashType::Type,
+            other_code_hash.pack(),
+            Bytes::from(env.change_lock_arg.as_bytes().to_vec()),
+        );
+        let address = Address::new(TEST_NETWORK, payload, false);
+        let err = env
+            .funding(address)
+            .expect_err("address with the same args but a different code hash must be rejected");
+        assert!(err.contains("does not match"), "unexpected error: {}", err);
+    }
 }
